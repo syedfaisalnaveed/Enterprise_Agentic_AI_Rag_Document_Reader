@@ -1,0 +1,56 @@
+﻿
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# IDE and editor
+.vscode/
+.idea/
+
+# Logs
+logs/
+*.log
+
+# Application data and uploaded documents
+data/organizations/
+data/temp/
+data/processed/
+data/qdrant/
+data/test_manuals/
+data/test_manuals_batch_manifest.json
+
+# Generated files
+*.db
+*.sqlite3
+*.pdf.tmp
+furnace_page_7.png
+# OS files
+.DS_Store
+Thumbs.db
+
+# Coverage
+htmlcov/
+.coverage
+coverage.xml
+
+# Local development resources and installers
+.agents/
+Softwares/
+
+# Local development backups
+app/ingestion/extractor_before_enhancement.py
