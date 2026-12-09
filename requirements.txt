@@ -1,4 +1,5 @@
-﻿# Backend API
+﻿
+# Backend API
 fastapi>=0.121.0
 uvicorn[standard]>=0.32.0
 python-multipart>=0.0.20
@@ -38,6 +39,8 @@ openpyxl>=3.1.0
 Pillow>=11.0.0
 opencv-python-headless>=4.10.0
 pytesseract>=0.3.13
+rapidocr==3.10.1
+onnxruntime==1.32.0
 
 # File monitoring and background processing
 watchdog>=6.0.0

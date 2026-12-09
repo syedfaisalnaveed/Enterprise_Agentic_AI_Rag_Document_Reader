@@ -5,7 +5,7 @@ PDF document extraction and OCR engine.
 Responsibilities:
 - Extract native text from PDF pages.
 - Detect pages with insufficient native text.
-- Apply OCR to scanned or image-based pages.
+- Apply RapidOCR to scanned or image-based pages.
 - Preserve page numbers and extraction provenance.
 - Capture OCR confidence where available.
 - Extract document metadata and page information.
@@ -17,30 +17,32 @@ create embeddings, or communicate with Qdrant.
 Diagram interpretation, advanced table extraction and
 visual document understanding belong to later processing stages.
 ===================================================================================
-What has improved that were not in previous version extractor_before_enhancement.py
+What has improved compared with extractor_before_enhancement.py
 -----------------------------------------------------------------------------------
-The revised extractor now provides:
-- Native text extraction with OCR fallback.
-- Grayscale conversion and contrast enhancement before OCR.
-- OCR word-confidence measurement.
+The revised extractor provides:
+- Native text extraction with RapidOCR fallback.
+- PP-OCRv6 SMALL detection and recognition using ONNX Runtime.
+- Lazy OCR model initialization.
+- OCR confidence measurement, retained on a 0-100 scale.
 - Better selection between native and OCR output.
 - Page dimensions in PDF points.
 - Embedded image counts for downstream visual processing.
 - Average OCR confidence across processed pages.
 - A list of pages with no extractable text.
-- More specific errors, including OCR timeout and missing Tesseract.
-It also preserves your existing 100 MB upload limit and installed technology stack.
+- Specific errors for OCR initialization and processing failures.
 
+It preserves the configured upload limit and the existing
+ExtractedPage and ExtractedDocument data structures.
 """
 
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pymupdf
-import pytesseract
-from PIL import Image, ImageEnhance, ImageOps
-from pytesseract import Output
+from PIL import Image
+from rapidocr import RapidOCR
 
 from app.core.config import settings
 
@@ -143,10 +145,9 @@ class PDFExtractor:
     2. Extract native text from each page.
     3. Detect pages with insufficient native text.
     4. Render those pages at the configured DPI.
-    5. Preprocess rendered images.
-    6. Run Tesseract OCR.
-    7. Compare native and OCR results.
-    8. Return structured page-level results.
+    5. Run RapidOCR using PP-OCRv6 SMALL.
+    6. Compare native and OCR results.
+    7. Return structured page-level results.
     """
 
     def __init__(
@@ -176,7 +177,13 @@ class PDFExtractor:
         self.ocr_language = ocr_language
         self.dpi = dpi
         self.min_native_text_chars = min_native_text_chars
+
+        # Retained for compatibility with existing callers.
+        # RapidOCR does not provide the same per-page timeout option.
         self.ocr_timeout_seconds = ocr_timeout_seconds
+
+        # Load the OCR model only when OCR is first required.
+        self._ocr_engine: RapidOCR | None = None
 
     # ---------------------------------------------------------
     # File validation
@@ -256,37 +263,40 @@ class PDFExtractor:
         )
 
     # ---------------------------------------------------------
-    # Image preprocessing
+    # OCR engine initialization
     # ---------------------------------------------------------
 
-    @staticmethod
-    def _preprocess_image(image: Image.Image) -> Image.Image:
+    def _get_ocr_engine(self) -> RapidOCR:
         """
-        Improve image readability before OCR.
+        Initialize and return the RapidOCR engine.
 
-        Operations:
-        - Convert to grayscale.
-        - Improve local contrast.
-        - Apply moderate contrast enhancement.
+        The installed RapidOCR configuration selects:
+        - Engine: ONNX Runtime
+        - Detection: PP-OCRv6 SMALL
+        - Recognition: PP-OCRv6 SMALL
+        - Execution: CPU
 
-        The original rendered image is not modified.
+        These settings match the successful SMALL benchmark.
         """
 
-        processed = ImageOps.grayscale(image)
+        if self._ocr_engine is None:
+            try:
+                self._ocr_engine = RapidOCR()
 
-        processed = ImageOps.autocontrast(
-            processed,
-            cutoff=1,
-        )
+            except Exception as exc:
+                raise DocumentExtractionError(
+                    "Unable to initialize RapidOCR. "
+                    f"Check the installed OCR models and dependencies: {exc}"
+                ) from exc
 
-        processed = ImageEnhance.Contrast(
-            processed
-        ).enhance(1.5)
+        return self._ocr_engine
 
-        return processed
+    # ---------------------------------------------------------
+    # PDF page rendering
+    # ---------------------------------------------------------
 
     def _render_page(self, page: pymupdf.Page) -> Image.Image:
-        """Render a PDF page into a PIL image."""
+        """Render a PDF page into an RGB PIL image."""
 
         scale = self.dpi / 72
 
@@ -312,76 +322,58 @@ class PDFExtractor:
         page_number: int,
     ) -> tuple[str, float | None]:
         """
-        Extract OCR text and calculate average word confidence.
+        Extract OCR text and calculate average segment confidence.
 
-        Tesseract returns confidence values for recognized words.
-        Invalid and negative confidence values are excluded.
+        RapidOCR returns recognized text segments and confidence
+        scores between 0 and 1. Confidence is converted to a
+        0-100 scale to preserve the existing extractor convention.
         """
 
-        processed_image = self._preprocess_image(image)
-
         try:
-            result = pytesseract.image_to_data(
-                processed_image,
-                lang=self.ocr_language,
-                output_type=Output.DICT,
-                config="--psm 3",
-                timeout=self.ocr_timeout_seconds,
+            ocr_engine = self._get_ocr_engine()
+
+            # Use RGB input, matching the benchmark's image-based
+            # RapidOCR processing rather than Tesseract preprocessing.
+            image_array = np.asarray(
+                image.convert("RGB")
             )
 
-        except pytesseract.TesseractNotFoundError as exc:
+            result = ocr_engine(image_array)
+
+            if result is None:
+                return "", None
+
+            texts = result.txts or []
+            scores = result.scores or []
+
+        except DocumentExtractionError:
+            raise
+
+        except Exception as exc:
             raise DocumentExtractionError(
-                "Tesseract OCR engine was not found. "
-                "Install Tesseract and ensure it is available "
-                "through the system PATH."
+                f"RapidOCR failed on PDF page {page_number}: {exc}"
             ) from exc
 
-        except pytesseract.TesseractError as exc:
-            raise DocumentExtractionError(
-                f"Tesseract failed on PDF page {page_number}: {exc}"
-            ) from exc
-
-        except RuntimeError as exc:
-            raise DocumentExtractionError(
-                f"OCR timed out on PDF page {page_number} "
-                f"after {self.ocr_timeout_seconds} seconds."
-            ) from exc
-
-        # Group recognized words into their original text lines.
-        lines: dict[tuple[int, int, int], list[str]] = {}
-
-        confidence_values: list[float] = []
-
-        for index, word in enumerate(result["text"]):
-
-            word = word.strip()
-
-            if not word:
-                continue
-
-            key = (
-                result["block_num"][index],
-                result["par_num"][index],
-                result["line_num"][index],
-            )
-
-            lines.setdefault(key, []).append(word)
-
-            try:
-                confidence = float(result["conf"][index])
-
-                if confidence >= 0:
-                    confidence_values.append(confidence)
-
-            except (TypeError, ValueError, IndexError):
-                continue
-
+        # RapidOCR returns recognized text segments.
         ocr_text = "\n".join(
-            " ".join(words)
-            for words in lines.values()
+            str(text).strip()
+            for text in texts
+            if text and str(text).strip()
         )
 
         ocr_text = self._clean_text(ocr_text)
+
+        confidence_values: list[float] = []
+
+        for score in scores:
+            try:
+                confidence = float(score)
+
+                if 0.0 <= confidence <= 1.0:
+                    confidence_values.append(confidence * 100)
+
+            except (TypeError, ValueError):
+                continue
 
         average_confidence = None
 
